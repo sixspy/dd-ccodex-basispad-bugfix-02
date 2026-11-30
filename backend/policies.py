@@ -26,9 +26,14 @@ def notional(price: float, qty: float) -> float:
 
 
 def funding_payment(position_qty: float, rate: float, mark: float) -> float:
-    """多头支付正费率；空头收取。"""
-    # BUGFIX-02 埋雷：funding_payment 漏掉多头支付负号
-    return position_qty * mark * rate
+    """多头支付正费率；空头收取。
+
+    basispad-bugfix-02（费率符号埋雷案）：费率支付符号取反校正——
+    支付方向恒为仓位方向的反号，多头(qty>0)在正费率下支付为负，
+    空头(qty<0)在正费率下收取为正；rate 为负时方向自然翻转。
+    与 funding_svc 计提、marks_svc 盯市符号核对同源，禁止另立公式。
+    """
+    return -position_qty * mark * rate
 
 
 def unrealized_pnl(qty: float, avg_entry: float, mark: float) -> float:

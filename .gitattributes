@@ -1,0 +1,13 @@
+# basispad-bugfix-02：统一文本行尾为 LF，消除 CRLF 噪声 diff
+* text=auto eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.ini text eol=lf
+*.yml text eol=lf
+*.txt text eol=lf
+*.db binary
+*.pyc binary

@@ -13,6 +13,11 @@ from policies import assert_writable_role, funding_payment
 
 router = APIRouter(prefix="/api/funding", tags=["funding"])
 
+# basispad-bugfix-02 印记：费率符号埋雷案
+SIGN_CASE = "费率符号埋雷案"
+# 浮点同口径比对容差
+_SIGN_EPS = 1e-9
+
 
 class SnapshotBody(BaseModel):
     code: str
@@ -38,14 +43,29 @@ def list_snapshots(status: str | None = None, user=Depends(current_user)):
 
 @router.get("/ledgers")
 def list_ledgers(snapshot_id: int | None = None, user=Depends(current_user)):
-    sql = "SELECT * FROM funding_ledgers WHERE 1=1"
+    """费率台账只读，附与 policies 同源的符号核对字段（费率符号埋雷案）。"""
+    sql = (
+        "SELECT fl.*, fs.rate AS snap_rate, fs.mark_price AS snap_mark"
+        " FROM funding_ledgers fl JOIN funding_snapshots fs ON fs.id=fl.snapshot_id WHERE 1=1"
+    )
     args: list = []
     if snapshot_id:
-        sql += " AND snapshot_id=?"
+        sql += " AND fl.snapshot_id=?"
         args.append(snapshot_id)
-    sql += " ORDER BY id DESC"
+    sql += " ORDER BY fl.id DESC"
     with connect() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        out = []
+        for r in conn.execute(sql, args).fetchall():
+            d = dict(r)
+            expected = funding_payment(r["position_qty"], r["snap_rate"], r["snap_mark"])
+            d["expected_payment"] = expected
+            # 与公式同源比对：符号与数值一致才算校正通过
+            d["sign_ok"] = abs(r["payment"] - expected) <= _SIGN_EPS
+            d["direction"] = "支付" if r["payment"] < 0 else ("收取" if r["payment"] > 0 else "零")
+            d.pop("snap_rate", None)
+            d.pop("snap_mark", None)
+            out.append(d)
+        return out
 
 
 @router.post("/snapshots")
@@ -75,7 +95,12 @@ def create_snapshot(body: SnapshotBody, user=Depends(require_roles("admin", "tra
 
 @router.post("/snapshots/{sid}/accrue")
 def accrue_snapshot(sid: int, user=Depends(require_roles("admin", "trader"))):
-    """正式计提：同事务写 ledger；与影子路径互斥由题面择一。"""
+    """甲路径正式计提（费率符号埋雷案 · 符号修复正确性口径）。
+
+    同事务写正式 funding_ledgers 并调整仓位 realized_pnl；费率公式与仓位方向
+    在同一事务内联查 positions（缺陷边表）对齐。符号错误一律整笔回滚，
+    正式区零增、快照留 draft；不走影子草案，禁止第三路旁门。
+    """
     assert_writable_role(user["role"])
     resource = f"funding:{sid}"
     with connect() as conn:
@@ -90,6 +115,7 @@ def accrue_snapshot(sid: int, user=Depends(require_roles("admin", "trader"))):
             conflict = conn.execute(
                 "SELECT 1 FROM settle_batches WHERE official=1 AND status='official'"
             ).fetchone()
+            # 缺陷边表同事务联查：费率公式输入（仓位方向 qty）与仓证边必须一致
             positions = conn.execute(
                 "SELECT * FROM positions WHERE instrument_id=? AND qty != 0",
                 (snap["instrument_id"],),
@@ -98,14 +124,26 @@ def accrue_snapshot(sid: int, user=Depends(require_roles("admin", "trader"))):
             created = []
             for i, p in enumerate(positions, start=1):
                 pay = funding_payment(p["qty"], snap["rate"], snap["mark_price"])
-                # BUGFIX-02 埋雷：计提仍落库反号 payment
+                # 符号护栏（与公式同源）：多头正费率必须支付为负，空头正费率收取为正。
+                # 任一行符号反号即判定本笔符号错误，整笔回滚，正式台账零增。
+                side_ok = (p["qty"] * snap["rate"]) == 0 or (
+                    (p["qty"] * snap["rate"] > 0) == (pay < 0)
+                )
+                formula_ok = abs(
+                    pay - (-p["qty"] * snap["mark_price"] * snap["rate"])
+                ) <= _SIGN_EPS
+                if not side_ok or not formula_ok:
+                    raise HTTPException(
+                        400,
+                        f"{SIGN_CASE}: 费率支付符号校正失败，仓位方向与公式不同源，整笔回滚",
+                    )
                 code = f"FLG-{sid}-{i:03d}"
                 conn.execute(
                     "INSERT INTO funding_ledgers(code,snapshot_id,sleeve_id,instrument_id,position_qty,payment,status,created_at)"
                     " VALUES(?,?,?,?,?,?,?,?)",
                     (code, sid, p["sleeve_id"], p["instrument_id"], p["qty"], pay, "accrued", now),
                 )
-                # 记入已实现（费率）
+                # 记入已实现（费率）：支付方向与仓证边一致，负支付即减权益
                 conn.execute(
                     "UPDATE positions SET realized_pnl = realized_pnl + ?, updated_at=? WHERE id=?",
                     (pay, now, p["id"]),
@@ -114,12 +152,25 @@ def accrue_snapshot(sid: int, user=Depends(require_roles("admin", "trader"))):
             conn.execute(
                 "UPDATE funding_snapshots SET status='accrued' WHERE id=?", (sid,)
             )
-            audit(conn, user["username"], "accrue", "funding_snapshot", sid, f"rows={len(created)}")
+            audit(
+                conn,
+                user["username"],
+                "accrue",
+                "funding_snapshot",
+                sid,
+                f"{SIGN_CASE} rows={len(created)} sign=checked",
+            )
             conn.commit()
-            return {"ok": True, "ledgers": created, "conflict_hint": bool(conflict)}
+            result = {"ok": True, "ledgers": created, "conflict_hint": bool(conflict)}
+        except Exception:
+            # 甲路径：符号/任何错误都整笔回滚，正式区零增
+            conn.rollback()
+            raise
         finally:
+            # finally 必达（含 return 与异常路径），保证锁不残留；异常路径回滚后再提交释放
             release_lock(conn, resource, user["username"])
             conn.commit()
+        return result
 
 
 @router.post("/snapshots/{sid}/void")

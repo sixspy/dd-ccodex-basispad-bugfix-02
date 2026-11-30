@@ -24,9 +24,11 @@ PRODUCT_META = {
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    # basispad-bugfix-02（费率符号埋雷案）：并发写等待窗口，避免争用直接抛 database is locked
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 

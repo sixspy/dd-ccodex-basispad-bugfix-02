@@ -55,12 +55,21 @@ window.FundingView = {
     </div>
     <div class="panel">
       <h3>费率台账</h3>
+      <p class="err" v-if="ledgers.some(r => r.sign_ok === false)">
+        费率符号异常告警：存在与公式不同源的反号支付，正式计提须整笔回滚校正（费率符号埋雷案）。
+      </p>
       <table>
-        <thead><tr><th>编码</th><th>快照</th><th>簿</th><th>仓位</th><th>支付</th><th>状态</th></tr></thead>
+        <thead><tr><th>编码</th><th>快照</th><th>簿</th><th>仓位</th><th>支付</th><th>方向</th><th>符号核对</th><th>状态</th></tr></thead>
         <tbody>
           <tr v-for="r in ledgers" :key="r.id">
             <td>{{ r.code }}</td><td>{{ r.snapshot_id }}</td><td>{{ r.sleeve_id }}</td>
-            <td>{{ r.position_qty }}</td><td>{{ r.payment }}</td><td>{{ r.status }}</td>
+            <td>{{ r.position_qty }}</td><td>{{ r.payment }}</td>
+            <td>{{ r.direction }}</td>
+            <td>
+              <span v-if="r.sign_ok" class="tag ok">与公式同源</span>
+              <span v-else class="tag warn">费率符号异常：方向反号</span>
+            </td>
+            <td>{{ r.status }}</td>
           </tr>
         </tbody>
       </table>

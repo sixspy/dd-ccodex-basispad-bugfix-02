@@ -32,6 +32,15 @@ def summary(user=Depends(current_user)):
             "SELECT COUNT(*) c FROM settle_batches WHERE official=1"
         ).fetchone()["c"]
         wallet_bal = conn.execute("SELECT COALESCE(SUM(balance),0) s FROM wallets").fetchone()["s"]
+        # 费率符号埋雷案：与公式同口径统计反号正式台账，避免总览假绿
+        inverted = conn.execute(
+            """
+            SELECT COUNT(*) c FROM funding_ledgers fl
+            JOIN funding_snapshots fs ON fs.id=fl.snapshot_id
+            WHERE fl.status IN ('accrued','settled')
+              AND ABS(fl.payment - (-fl.position_qty * fs.mark_price * fs.rate)) > 1e-9
+            """
+        ).fetchone()["c"]
         upnl = 0.0
         for p in conn.execute("SELECT * FROM positions WHERE qty != 0").fetchall():
             mark = conn.execute(
@@ -50,4 +59,5 @@ def summary(user=Depends(current_user)):
             "official_settle_batches": official_settle,
             "wallet_balance_sum": wallet_bal,
             "aggregate_upnl": upnl,
+            "inverted_funding_rows": inverted,
         }

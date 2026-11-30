@@ -1,6 +1,7 @@
 """写路径资源锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -20,16 +21,35 @@ class LockBody(BaseModel):
 
 
 def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120) -> None:
+    """争用段独立（费率符号埋雷案 · 费率符号互斥）。
+
+    原子 upsert 占位，消除旧实现 SELECT-then-INSERT 的检查-执行竞态窗口：
+    过期锁先清理，随后单条 INSERT ... ON CONFLICT 决定归属——
+    持锁者本人可重入覆盖，他人持锁则由唯一约束冲突转 409。
+    """
     now = time.time()
     conn.execute("DELETE FROM write_locks WHERE expires_at < ?", (now,))
-    row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
-    if row and row["holder"] != holder and row["expires_at"] > now:
-        raise HTTPException(409, f"资源锁定中: {resource} by {row['holder']}")
-    conn.execute("DELETE FROM write_locks WHERE resource=?", (resource,))
-    conn.execute(
-        "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
-        (resource, holder, reason, now + ttl_sec),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)"
+            " ON CONFLICT(resource) DO UPDATE SET"
+            " holder=excluded.holder, reason=excluded.reason, expires_at=excluded.expires_at"
+            " WHERE write_locks.holder=excluded.holder OR write_locks.expires_at < ?",
+            (resource, holder, reason, now + ttl_sec, now),
+        )
+    except sqlite3.IntegrityError:
+        row = conn.execute(
+            "SELECT holder FROM write_locks WHERE resource=?", (resource,)
+        ).fetchone()
+        owner = row["holder"] if row else "unknown"
+        raise HTTPException(409, f"资源锁定中: {resource} by {owner}")
+    # 兜底：若 WHERE 不匹配则 upsert 为空更新，需复查归属
+    row = conn.execute(
+        "SELECT holder FROM write_locks WHERE resource=?", (resource,)
+    ).fetchone()
+    if not row or row["holder"] != holder:
+        owner = row["holder"] if row else "unknown"
+        raise HTTPException(409, f"资源锁定中: {resource} by {owner}")
 
 
 def release_lock(conn, resource: str, holder: str) -> None:
